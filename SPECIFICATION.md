@@ -21,11 +21,29 @@ For the plugin's hooks to fire, the plugin entry in `openclaw.json` must include
 
 Without this setting, the `before_agent_reply` hook will not receive conversation context, meaning messages cannot be intercepted and buffered. The plugin will not function.
 
-#### Required Telegram streaming configuration (for transcript preservation)
+#### Telegram streaming configuration (corrected 2026-10-17)
 
-Transcript preservation depends on the OpenClaw `message_sending` hook being dispatched on **all** outbound (auto-reply) paths from the Telegram channel adapter. Without configuring the channel's streaming mode, the SDK's outbound aggregator takes an optimised path on auto-reply agent outbounds that bypasses plugin hooks — so the buffer preamble is silently dropped even though everything else (buffering, `prependContext` injection, agent acknowledgement) works correctly. Per OpenClaw issue [#65535](https://github.com/openclaw/openclaw/issues/65535) the hook is unreliable against streaming-aware outbound paths unless the channel adapter is opted in via the account's `streaming.mode`.
+> **Correction.** An earlier version of this section claimed that transcript
+> preservation required `streaming.mode: "progress"` on the Telegram account,
+> and that a missing streaming block was why buffered messages did not appear.
+> **That diagnosis was wrong.** It is retained here in corrected form so the
+> mistake is not repeated.
 
-The verified-working configuration, set on the Telegram account that hosts the plugin (typically `channels.telegram.accounts.default`):
+The `message_sending` hook **is** dispatched on agent-reply outbounds. Verified
+directly on a live install (OpenClaw 2026.10.4): the hook fired on plugin
+acknowledgements, on ordinary agent replies, and on the deactivation reply
+itself. Hook dispatch was never the problem.
+
+The real cause of missing transcript blocks was a **key mismatch** between the
+write and read sides of the consumed buffer. See
+[Transcript Preservation](#transcript-preservation).
+
+Whether `streaming.mode: "progress"` is *required* for hook dispatch remains
+**unverified**. The known-good install has it configured and has never been
+tested without it, so treat it as "present on the working install", not as a
+proven requirement.
+
+Configuration on the known-good install, for reference:
 
 ```json
 "channels": {
@@ -45,12 +63,18 @@ The verified-working configuration, set on the Telegram account that hosts the p
 }
 ```
 
-Notes:
+**Diagnosing transcript loss.** Do not grep for a `message_sending` log line.
+Before the 2026-10-17 patch the hook emitted no log at all, so its absence
+proved nothing. Instead check whether the consumed buffer was cleared:
 
-- The plain `channels.telegram.streaming` block (top-level on the channel, not under an account) is also accepted by some OpenClaw builds, but the per-account form is the documented location and matches the working install's config.
-- The value of `progress.toolProgress` and `progress.commandText` can be tuned; the plugin only requires `streaming.mode: "progress"` to engage the hook pipeline. Other modes may not engage it.
-- This requirement applies **only** to transcript preservation. Activation, buffering, deactivation, cancellation, and `prependContext` injection all work without the streaming block — but if transcript preservation is the goal, this block must be present on every Telegram account that is used with the plugin.
-- If a Telegram channel does not have this configuration, the plugin will load and run but the buffered messages will not appear in the session transcript on deactivation. There is no error: the SDK simply doesn't dispatch `message_sending` on the auto-reply path. Check the install's logs for `[multi-message-mode] message_sending` entries after `/mmd` — if those are absent, the streaming block is missing.
+```bash
+ls -la /tmp/openclaw/multi-message-mode/consumed/*/
+```
+
+A buffer still on disk after a deactivation reply means the hook did not consume
+it. The plugin now logs both ends of the pipeline at `info` level:
+`persisted consumed buffer (N chars) under keys [...]` on the write side, and
+`PREPENDED N chars to reply (read key '...'; cleared [...])` on the read side.
 
 ## Configuration
 
@@ -262,9 +286,35 @@ Buffered messages that reach the LLM via `prependContext` are *ephemeral*: they 
 
 To make buffered messages part of the durable transcript history, the plugin runs an additional pipeline on the deactivation reply:
 
-1. On deactivation in `before_prompt_build`, the buffer is **persisted** to `consumed/<normalized-session-id>/buffer.txt` before the active batch directory is deleted.
+1. On deactivation in `before_prompt_build`, the buffer is **persisted** to `consumed/<key>/buffer.txt` before the active batch directory is deleted. It is written under **every** key the write-side context can derive, with the full key list recorded in `keys.json` beside each copy (see *Consumed buffer keying* below).
 2. A new `message_sending` hook (priority 100) reads that consumed copy, formats the buffered entries into a transcript block, and returns it as a content patch on the outbound reply — using the SDK `return { content: ... }` contract that `runModifyingHook` consumes (in‑place mutation of `event.content` is ignored).
 3. The merged content reaches both delivery (Telegram) **and** the session transcript store, making the buffered messages searchable in history.
+
+**Consumed buffer keying.** The write side (`before_prompt_build`) and the read
+side (`message_sending`) receive different hook contexts, so the key must be
+derived from facts both sides can see:
+
+| Fact    | Write side (`before_prompt_build`)              | Read side (`message_sending`)       |
+| ------- | ----------------------------------------------- | ----------------------------------- |
+| peer    | `ctx.chatId`                                    | `event.to`, or `ctx.conversationId` |
+| topic   | parsed from `ctx.sessionKey` (`...:topic:<id>`) | `event.threadId`                    |
+| session | `ctx.sessionKey` (always present)               | **absent** on agent replies         |
+
+The peer id is normalised to a bare id (`telegram:8558875702` becomes
+`8558875702`). The topic segment is **required**, not cosmetic: without it every
+topic in a group collapses onto one key, and two topics running batches in
+parallel could cross-deliver. The peer-only key is therefore written only when
+no topic is known, so topics never share a key.
+
+Every key written for a buffer is recorded in `keys.json` beside it. Deletion
+replays that manifest rather than recomputing keys, because a fan-out write
+whose delete can only see a subset of the keys leaves stale copies behind, which
+then get replayed onto the next unrelated reply (observed 2026-10-17).
+
+The peer-wide fallback scan runs **only** when the context cannot identify a
+topic. A context that knows its topic must never fall back to scanning: a
+topic-scoped miss means "no buffer for this topic", and scanning would hand it a
+neighbouring topic's buffer. Delivering late beats delivering wrong.
 
 **Transcript block shape** (defaults shown):
 
@@ -282,14 +332,14 @@ To make buffered messages part of the durable transcript history, the plugin run
 
 The two heading strings are configurable via `bufferedMessagesHeader` and `assistantReplyHeader` (both default to the strings above). Setting either to an empty string suppresses the corresponding heading; the messages and the reply still appear, just without a label.
 
-The consumed directory is one‑shot: it is deleted inside `message_sending` once the patch is returned. If the hook fails to fire or the gateway crashes between `before_prompt_build` and `message_sending`, the consumed directory survives on disk as a recoverable artifact (a stale‑cleanup sweep could be added in a future version).
+The consumed buffer is one‑shot: every key listed in its `keys.json` manifest is deleted inside `message_sending` once the patch is returned. If the hook fails to fire or the gateway crashes between `before_prompt_build` and `message_sending`, the consumed directory survives on disk as a recoverable artifact (a stale‑cleanup sweep could be added in a future version).
 
 This feature applies to **deactivation only**. Cancellation (`/mmc`) deletes everything immediately; nothing is preserved, mirroring the explicit user intent to discard.
 
 ## State & Persistence
 
 - **Active batch location**: `/tmp/openclaw/multi‑message‑mode/batch/<normalized‑session‑id>/`
-- **Consumed (one‑shot) location**: `/tmp/openclaw/multi‑message‑mode/consumed/<normalized‑session‑id>/` — see [Transcript Preservation](#transcript-preservation).
+- **Consumed (one‑shot) location**: `/tmp/openclaw/multi‑message‑mode/consumed/<key>/` — keys are peer- and topic-scoped, and each copy carries a `keys.json` manifest listing every key the buffer was written under. See [Transcript Preservation](#transcript-preservation).
 - **Files** (under `batch/<id>/`):
   - `active` – empty flag file (exists → batch is active)
   - `buffer.txt` – concatenated messages with timestamps and separators (`[<timestamp>] message\n-|-\n`)
@@ -304,7 +354,7 @@ This feature applies to **deactivation only**. Cancellation (`/mmc`) deletes eve
 
 - **`before_agent_reply`** (priority 100): Handles activation, cancellation, buffering, and deactivation detection. Blocks agent turns while batch is active and returns the acknowledgment reply.
 - **`before_prompt_build`** (priority 100): Detects deactivation messages (`/mmd` or voice), reads the buffer, **persists a copy** to `consumed/<id>/buffer.txt`, deletes the active directory, and injects the buffer via `prependContext`.
-- **`message_sending`** (priority 100): Reads `consumed/<id>/buffer.txt` if present, formats it as a transcript block, returns it as a `{ content: ... }` patch on the outbound reply, then deletes the consumed directory. No‑op for ordinary replies without a deactivation pending. Requires the Telegram `streaming.mode: "progress"` configuration — see [Required Telegram streaming configuration](#required-telegram-streaming-configuration-for-transcript-preservation). See also [Transcript Preservation](#transcript-preservation).
+- **`message_sending`** (priority 100): Reads `consumed/<id>/buffer.txt` if present, formats it as a transcript block, returns it as a `{ content: ... }` patch on the outbound reply, then deletes the consumed directory. No‑op for ordinary replies without a deactivation pending. It reads the first of its candidate keys that holds a buffer, and deletes every key listed in that buffer\'s `keys.json` manifest. See also [Transcript Preservation](#transcript-preservation).
 
 ## Edge Cases & Error Handling
 
@@ -329,7 +379,7 @@ This feature applies to **deactivation only**. Cancellation (`/mmc`) deletes eve
 ✅ Voice cancellation (slash command and voice keyword)
 ✅ Echo acknowledgment (`echoBuffer` + `echoTruncation`) with truncation logic
 ✅ Transcript preservation: one‑shot consumed buffer + `message_sending` patch on deactivation reply; configurable `bufferedMessagesHeader` / `assistantReplyHeader`
-⚠ Transcript preservation requires the Telegram channel account to be configured with `streaming.mode: "progress"` — see [Required Telegram streaming configuration](#required-telegram-streaming-configuration-for-transcript-preservation). Without it, the SDK does not dispatch `message_sending` on auto-reply outbounds and the buffered messages are silently dropped from the transcript.
+⚠ Transcript preservation depends on the consumed buffer being found by the `message_sending` hook on the deactivation reply. The write and read sides derive their keys from different hook contexts — see [Consumed buffer keying](#transcript-preservation). Verify with `PREPENDED N chars to reply (read key '...'; cleared [...])` in the gateway log.
 
 ---
 

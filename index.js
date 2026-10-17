@@ -103,35 +103,176 @@ const cancelBatch = async (identifier) => {
 // session transcript. Lives under a separate root from the active
 // batch state, keyed by identifier. Cleared by message_sending
 // after the patch is returned.
+//
+// KEYING: the write side (before_prompt_build) and the read side
+// (message_sending) receive different hook contexts. The write side
+// always has sessionKey; an agent-reply message_sending has NO
+// sessionKey, so a sessionKey-derived identifier cannot be computed
+// there. Both sides CAN derive accountId + bare peer + topic:
+//   write: ctx.chatId + topic parsed from ctx.sessionKey ("...:topic:18505")
+//   read:  event.to   + event.threadId (populated on the agent-reply path)
+// Verified against live dumps 2026-10-17.
+//
+// The topic segment is REQUIRED, not cosmetic: without it every topic
+// in a group collapses onto one key and two topics running batches in
+// parallel could cross-deliver. The peer-only key is therefore written
+// only when no topic is known, so topics never share a key.
+//
+// Every key written for a buffer is recorded in keys.json beside it.
+// Deletion replays that manifest rather than recomputing keys, because
+// a fan-out write whose delete can only see a subset of the keys leaks
+// stale copies (observed 2026-10-17: stale buffer replayed on the next
+// activate).
 
 const CONSUMED_ROOT = '/tmp/openclaw/multi-message-mode/consumed';
+const KEYS_MANIFEST = 'keys.json';
 
 const getConsumedDir = (identifier) => {
   return join(CONSUMED_ROOT, normalizeIdentifier(identifier));
 };
 
-// Copy buffer.txt to consumed/<id>/buffer.txt so message_sending
-// can prepend it to the outbound reply. Fires once per deactivation.
-const persistConsumedBuffer = async (identifier, content) => {
-  const dir = getConsumedDir(identifier);
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(join(dir, 'buffer.txt'), content);
+// Reduce a peer reference to its bare id, dropping a leading channel
+// prefix ("telegram:8558875702" -> "8558875702") and a trailing
+// topic/thread segment. A leading numeric segment is never treated as
+// a channel name, so bare ids pass through untouched.
+const normalizePeer = (raw) => {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const parts = String(raw).split(':').filter(Boolean);
+  if (parts.length > 1 && /^[a-z][a-z0-9_-]*$/i.test(parts[0])) parts.shift();
+  while (parts.length > 1 && /^(topic|thread|dm)$/i.test(parts[parts.length - 2])) {
+    parts.length -= 2;
+  }
+  return parts.join(':') || null;
 };
 
-const readConsumedBuffer = async (identifier) => {
+// Topic/thread id when the context exposes one. sessionKey ends with
+// ":topic:<id>"; message_sending's event carries threadId directly.
+const parseTopicFromSessionKey = (sessionKey) => {
+  if (!sessionKey) return null;
+  const match = String(sessionKey).match(/:topic:([^:]+)$/);
+  return match ? match[1] : null;
+};
+
+// Write side supplies ctx.chatId; read side supplies event.to.
+const getPeer = (event, ctx) => {
+  for (const candidate of [event?.to, ctx?.chatId, ctx?.conversationId]) {
+    const peer = normalizePeer(candidate);
+    if (peer) return peer;
+  }
+  return null;
+};
+
+const getTopic = (event, ctx) => {
+  const raw = event?.threadId ?? parseTopicFromSessionKey(ctx?.sessionKey) ?? ctx?.threadId ?? null;
+  if (raw === null || raw === undefined || raw === '') return null;
+  return String(raw);
+};
+
+const getAccountId = (ctx) => normalizeIdentifier(ctx?.accountId ?? 'default');
+
+// Every key this context could legitimately read or write, primary first.
+const getConsumedKeys = (event, ctx) => {
+  const keys = [];
+  const primary = getIdentifier(ctx);
+  if (primary) keys.push(primary);
+  const peer = getPeer(event, ctx);
+  if (peer) {
+    const accountId = getAccountId(ctx);
+    const topic = getTopic(event, ctx);
+    // Topic-scoped when known, so two topics never share a key.
+    keys.push(topic ? `${accountId}:${peer}:topic:${topic}` : `${accountId}:${peer}`);
+  }
+  return [...new Set(keys)];
+};
+
+// Last-resort scan for a buffer scoped to this peer. Used only when no
+// candidate key matched, and only when exactly one such buffer exists —
+// ambiguity means we do not guess. Directory names are normalized by
+// getConsumedDir, so the comparison prefix must be normalized too.
+const scanForPeerBuffer = async (event, ctx) => {
+  const peer = getPeer(event, ctx);
+  if (!peer) return null;
+  const dirPrefix = normalizeIdentifier(`${getAccountId(ctx)}:${peer}`);
+  let entries;
   try {
-    const dir = getConsumedDir(identifier);
-    return await fs.readFile(join(dir, 'buffer.txt'), 'utf8');
+    entries = await fs.readdir(CONSUMED_ROOT);
   } catch {
     return null;
   }
+  const matches = [];
+  for (const entry of entries) {
+    if (entry !== dirPrefix && !entry.startsWith(`${dirPrefix}_topic_`)) continue;
+    try {
+      const content = await fs.readFile(join(CONSUMED_ROOT, entry, 'buffer.txt'), 'utf8');
+      matches.push({ key: entry, content });
+    } catch {
+      // unreadable entry — ignore
+    }
+  }
+  return matches.length === 1 ? matches[0] : null;
 };
 
-const deleteConsumedBuffer = async (identifier) => {
-  const dir = getConsumedDir(identifier);
+// Read the recorded key list for a buffer, falling back to the key we
+// found it under when no manifest is present.
+const readKeysManifest = async (key) => {
   try {
-    await fs.rm(dir, { recursive: true, force: true });
+    const raw = await fs.readFile(join(getConsumedDir(key), KEYS_MANIFEST), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
   } catch {}
+  return [key];
+};
+
+// Copy buffer.txt to consumed/<key>/buffer.txt so message_sending
+// can prepend it to the outbound reply. Fires once per deactivation.
+// Written under every candidate key, with the full key list recorded
+// beside each copy so deletion is exact.
+const persistConsumedBuffer = async (event, ctx, content) => {
+  const keys = getConsumedKeys(event, ctx);
+  for (const key of keys) {
+    const dir = getConsumedDir(key);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(join(dir, 'buffer.txt'), content);
+    await fs.writeFile(join(dir, KEYS_MANIFEST), JSON.stringify(keys));
+  }
+  return keys;
+};
+
+// Returns { content, key, keys } for the first candidate key holding a
+// buffer. `keys` is the full set written for that buffer.
+//
+// The peer-wide scan is a LAST RESORT and runs ONLY when this context
+// cannot identify a topic. A context that knows its topic must never
+// fall back to scanning: a topic-scoped miss means "no buffer for THIS
+// topic", and scanning would hand it a neighbouring topic's buffer
+// (caught in validation 2026-10-17). Better to deliver late than wrong.
+const readConsumedBuffer = async (event, ctx) => {
+  const candidates = getConsumedKeys(event, ctx);
+  for (const key of candidates) {
+    try {
+      const content = await fs.readFile(join(getConsumedDir(key), 'buffer.txt'), 'utf8');
+      return { content, key, keys: await readKeysManifest(key) };
+    } catch {
+      // try next candidate
+    }
+  }
+  if (getTopic(event, ctx) === null) {
+    const scanned = await scanForPeerBuffer(event, ctx);
+    if (scanned) {
+      return { content: scanned.content, key: scanned.key, keys: await readKeysManifest(scanned.key) };
+    }
+  }
+  return null;
+};
+
+// Clear every key recorded for this buffer, so no stale copy can be
+// picked up by a later outbound.
+const deleteConsumedBuffer = async (keys) => {
+  for (const key of keys) {
+    try {
+      await fs.rm(getConsumedDir(key), { recursive: true, force: true });
+    } catch {}
+  }
 };
 
 // Default header labels; overridden by pluginConfig when present.
@@ -491,6 +632,9 @@ export default definePluginEntry({
           content = transcript;
         }
         await appendToBuffer(identifier, content);
+        api.logger.info(`[multi-message-mode] before_agent_reply: BUFFERED ${content.length} chars for ${identifier} (voice=${transcript !== null})`);
+      } else {
+        api.logger.debug(`[multi-message-mode] before_agent_reply: batch active but messageText empty for ${identifier}`);
       }
 
       const ackText = buildAckText({ transcript, echoBuffer, echoTruncation });
@@ -534,8 +678,11 @@ export default definePluginEntry({
       // Persist a copy so message_sending can prepend it to the
       // outbound reply (Phase 2 transcript preservation). Lives
       // under a separate root from the active batch state.
+      // Written under every candidate key, because an agent-reply
+      // message_sending context has no sessionKey (see KEYING note).
       try {
-        await persistConsumedBuffer(identifier, bufferContent);
+        const keys = await persistConsumedBuffer(event, ctx, bufferContent);
+        api.logger.info(`[multi-message-mode] before_prompt_build: persisted consumed buffer (${bufferContent.length} chars) under keys [${keys.join(', ')}]`);
       } catch (err) {
         api.logger.warn(`[multi-message-mode] Failed to persist consumed buffer for ${identifier}: ${err.message}`);
       }
@@ -564,17 +711,26 @@ export default definePluginEntry({
     // hook's return value is consumed by runModifyingHook via
     // mergeResults { content: lastDefined(acc.content, next.content) }).
     api.on('message_sending', async (event, ctx) => {
-      const identifier = getIdentifier(ctx);
-      if (!identifier) return undefined;
+      const contentLength = typeof event?.content === 'string' ? event.content.length : -1;
+      const keys = getConsumedKeys(event, ctx);
+      api.logger.debug(`[multi-message-mode] message_sending: fired contentLen=${contentLength} candidateKeys=[${keys.join(', ')}]`);
+      if (keys.length === 0) {
+        api.logger.debug('[multi-message-mode] message_sending: no candidate keys, passing through');
+        return undefined;
+      }
 
-      const consumedBuffer = await readConsumedBuffer(identifier);
-      if (!consumedBuffer) return undefined; // No deactivation → pass through
+      const found = await readConsumedBuffer(event, ctx);
+      if (!found) {
+        api.logger.debug(`[multi-message-mode] message_sending: no consumed buffer for [${keys.join(', ')}], passing through`);
+        return undefined; // No deactivation → pass through
+      }
 
       const transcriptBlock = formatBufferForTranscript(
-        consumedBuffer,
+        found.content,
         api.pluginConfig ?? {},
       );
-      await deleteConsumedBuffer(identifier);
+      await deleteConsumedBuffer(found.keys);
+      api.logger.info(`[multi-message-mode] message_sending: PREPENDED ${transcriptBlock.length} chars to reply (read key '${found.key}'; cleared [${found.keys.join(', ')}])`);
 
       if (typeof event?.content === 'string' && event.content.length > 0) {
         return { content: transcriptBlock + '\n\n' + event.content };
