@@ -28,9 +28,18 @@ For the plugin's hooks to fire, the plugin entry in `openclaw.json` must include
 
 Without this setting, the `before_agent_reply` hook will not receive conversation context, meaning messages cannot be intercepted and buffered. The plugin will not function.
 
-### Required Telegram configuration for transcript preservation
+### Telegram configuration for transcript preservation
 
-Transcript preservation (prepending buffered messages to the session transcript) requires the Telegram channel adapter to dispatch the OpenClaw `message_sending` hook on auto‑reply agent outbounds. On some OpenClaw builds this hook is silently skipped for the auto‑reply path unless the channel account has streaming mode configured. Add this block to the Telegram account that hosts the plugin (typically `channels.telegram.accounts.default`):
+> **Corrected 2026-10-17.** An earlier version of this section claimed that
+> transcript preservation *required* `streaming.mode: "progress"`, and that a
+> missing streaming block was why buffered messages failed to appear. **That
+> diagnosis was wrong.** The `message_sending` hook is dispatched on agent-reply
+> outbounds; the real cause was a key mismatch between the hook that writes the
+> consumed buffer and the hook that reads it. See
+> [SPECIFICATION.md § Transcript Preservation](./SPECIFICATION.md#transcript-preservation).
+
+The known-good install runs this configuration on the Telegram account that
+hosts the plugin (typically `channels.telegram.accounts.default`):
 
 ```json
 "streaming": {
@@ -42,7 +51,22 @@ Transcript preservation (prepending buffered messages to the session transcript)
 }
 ```
 
-Without this, **activation, buffering and deactivation will all work**, but the buffered preamble will not appear in the session transcript after `/mmd` — there's no error, just a silent miss. See [SPECIFICATION.md § Required Telegram streaming configuration](./SPECIFICATION.md#required-telegram-streaming-configuration-for-transcript-preservation) for the rationale and edge‑cases.
+Whether it is *required* remains unverified — that install has never been tested
+without it, so treat it as "present on the working install" rather than a proven
+prerequisite.
+
+**If the transcript preamble is missing**, check whether the consumed buffer was
+cleared rather than grepping for a log line (before the 2026-10-17 patch the
+hook emitted no log at all, so its absence proved nothing):
+
+```bash
+ls -la /tmp/openclaw/multi-message-mode/consumed/*/
+```
+
+A buffer still on disk after a deactivation reply means the hook did not consume
+it. The plugin now logs both ends of the pipeline at `info` level:
+`persisted consumed buffer (N chars) under keys [...]` on the write side, and
+`PREPENDED N chars to reply (read key '...'; cleared [...])` on the read side.
 
 ## Installation
 
