@@ -325,12 +325,12 @@ const normalizeText = (text) => {
 // We want: "telegram:-1003690577722:topic:1867" (skip the chat type)
 const getIdentifier = (ctx) => {
   if (ctx.sessionKey) {
-    const match = ctx.sessionKey.match(/agent:\w+:(\w+):(?:group|user|channel):(.+)/);
+    const match = ctx.sessionKey.match(/agent:[^:]+:(\w+):(?:group|user|channel):(.+)/);
     if (match) {
       return `${match[1]}:${match[2]}`;
     }
     // Fallback: try simpler pattern
-    const fallback = ctx.sessionKey.match(/agent:\w+:(.+)/);
+    const fallback = ctx.sessionKey.match(/agent:[^:]+:(.+)/);
     if (fallback) {
       return fallback[1].replace(/:(group|user|channel):/, ':');
     }
